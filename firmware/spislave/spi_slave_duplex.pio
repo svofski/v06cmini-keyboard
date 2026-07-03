@@ -1,0 +1,86 @@
+.program spi_slave_duplex
+
+; --- Hardware Pin Mappings ---
+; IN base  : GPIO 16 (MOSI is pin 0, SCK is pin 2)
+; JMP pin  : GPIO 17 (SS)
+; OUT base : GPIO 19 (MISO)
+; SET base : GPIO 19 (MISO)
+;; test output on gpio 19
+;;.wrap_target
+;;loop:
+;;  set pindirs,1
+;;  set pins,1
+;;  set pins,0
+;;  jmp loop
+;;.wrap
+
+.wrap_target
+idle:
+  set pindirs, 0
+  ;set pins, 1
+  set x, 15
+  wait 1 pin 1 ; wait for SS==1 
+  wait 0 pin 1 ; wait for SS==0
+  
+  set pindirs, 1
+
+  pull block
+bitloop:
+  out pins, 1
+  wait 1 pin 2 ; gpio 18
+  in pins, 1
+  wait 0 pin 2 ; gpio 18
+  jmp x-- bitloop
+.wrap
+
+;;.wrap_target
+;;
+;;idle:
+;;    set pindirs, 0
+;;    jmp pin idle
+;;
+;;    set pindirs, 1
+;;
+;;    pull block
+;;
+;;    ; sync to first rising edge
+;;    wait 1 pin 2
+;;
+;;    set x, 15
+;;
+;;bitloop:
+;;    ; sample MOSI exactly on rising edge window
+;;    in pins, 1
+;;
+;;    ; prepare MISO for next cycle
+;;    out pins, 1
+;;
+;;    ; wait for falling edge (end of half-cycle)
+;;    wait 0 pin 2
+;;
+;;    ; wait for next rising edge (start of next bit)
+;;    wait 1 pin 2
+;;
+;;    jmp x-- bitloop
+;;
+;;    set pindirs, 0
+;;.wrap
+;;.wrap_target
+;;idle:
+;;    set pindirs, 0      ; [1 cycle] MISO -> High-Z
+;;    set pins, 1         ; SO = 1 just in case
+;;
+;;wait_ss:
+;;    jmp pin, wait_ss    ; [1 cycle] Block while SS is HIGH
+;;
+;;    ; --- Transfer Started ---
+;;    set pindirs, 1      ; [1 cycle] SS went LOW. MISO -> Output
+;;
+;;bitloop:
+;;    wait 0 pin 2
+;;    out pins, 1
+;;    wait 1 pin 2
+;;    in pins, 1
+;;    jmp pin, idle
+;;    jmp bitloop
+;;.wrap

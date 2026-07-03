@@ -1,28 +1,13 @@
 #include <cstdio>
+#include <array>
 #include <time.h>
 #include "pico/stdlib.h"
-#include "hardware/spi.h"
+#include "hardware/pio.h"
 #include "pico/multicore.h"
 
-#include <array>
+#include "config.h"
 
-#define SPI_PORT spi0
-#define PIN_MOSI 16 // slave input
-#define PIN_CS   17 // select (input)
-#define PIN_SCK  18 // clock
-#define PIN_MISO 19 // slave output
-
-#define MATRIX_ROW_PINS {0, 1, 2, 3, 4, 5, 6, 7}
-#define MATRIX_COL_PINS {8, 9, 10, 11, 12, 13, 14, 15}
-
-#define PIN_VVOD    28
-#define PIN_SBROS   27
-
-#define MODKEYS_LSB 20
-#define PIN_SS      20 // PC5
-#define PIN_US      21 // PC6
-#define PIN_RUSLAT  22 // PC7
-#define PIN_INDRUS  26 // LED output
+extern void pio_spi_slave_init(PIO * pio, uint * sm, uint * offset);
 
 #define PIN_MODKEYS_MASK  ((1<<(PIN_SS))|(1<<(PIN_US))|(1<<(PIN_RUSLAT))|(1<<(PIN_VVOD))|(1<<(PIN_SBROS)))
 #define PIN_INDRUS_MASK (1<<(PIN_INDRUS))
@@ -52,124 +37,127 @@ inline void select_columns(uint8_t w8)
     gpio_put_masked(0xff00, w8 << 8);
 }
 
-// Boneheaded SPI slave on rp2040 doesn't allow more than one word
-// per CS assertion, so we must be smart and push everything in 16-bit frame
-//
-// The known workaround for this is to use SPI mode 3, but it has drawbacks.
-void __time_critical_func(reset_spi)()
-{
-    spi_init(SPI_PORT, 1000*1000);
-    spi_set_format(SPI_PORT, 16, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST); 
-    spi_set_slave(SPI_PORT, true);
-}
+//void __time_critical_func(reset_spi)()
+//{
+//    spi_init(SPI_PORT, 1000*1000);
+//    spi_set_format(SPI_PORT, 16, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST); 
+//    spi_set_slave(SPI_PORT, true);
+//}
 
-// Because rp2040 spi slave is completely broken and it hogs MISO wire
-// rely on MISO function switch in the interrupt. this introduces
-// a delay between CS and the first bit readable by master.
-//
-// Luckily Espressif engineers are not forked in the head and there is
-// a beautiful feature that lets compensate for for this nonsense,
-// spi_device_interface_config_t.cs_ena_pretrans lets CS to set up before
-// transmission starts, so we're golden.
-void __time_critical_func(spi_exchange)()
-{
-    // prepare data
-    uint32_t all = gpio_get_all();
-    uint8_t rows = all & 0xff;
-
-    // RUSLAT|US|SS|000|SBROS|VVOD
-    uint8_t modkeys = ((all >> MODKEYS_LSB) & 7) << PC_MODKEYS_LSB;
-
-    modkeys |= (1 & (all >> PIN_VVOD)) << 0;
-    modkeys |= (1 & (all >> PIN_SBROS)) << 1;
-
-    // 0: read command
-    txbyte = (modkeys << 8) | rows;
-    
-    spi_get_hw(SPI_PORT)->dr = (uint32_t)txbyte; // prime up tx buffer
-                                                 //
-    while (!spi_is_readable(SPI_PORT)) 
-        tight_loop_contents();
-    rxbyte[2] = gpio_get(PIN_CS);
-
-    *(uint16_t *)(&rxbyte[0]) = spi_get_hw(SPI_PORT)->dr;
-
-    last_cmd = rxbyte[1];
-    switch (last_cmd) {
-        case 0xe5:
-            // column select
-            select_columns(rxbyte[0]);
-            break;
-        case 0xe6:
-            // send rows (primed)
-            break;
-        case 0xe7:
-            // read modkeys (primed)
-            break;
-        case 0xe8:
-            // set rus/lat
-            gpio_put(PIN_INDRUS, (rxbyte[0] >> PC_BIT_INDRUS) & 1);
-            break;
-    }
-    rxbyte[3] = gpio_get(PIN_CS);
-
-    for (size_t i = 0; i < 4; ++i) {
-        if (debug_i < debug.size()) {
-            debug[debug_i++] = rxbyte[i];
-        }
-    }
-}
-
-
-// status reg is found once in prepare_soup()
-static io_ro_32 *status_reg_cs;
-
-void prepare_soup()
-{
-    io_irq_ctrl_hw_t *irq_ctrl_base = get_core_num() ? &iobank0_hw->proc1_irq_ctrl : &iobank0_hw->proc0_irq_ctrl;
-    status_reg_cs = &irq_ctrl_base->ints[PIN_CS / 8];
-}
-
-void __time_critical_func(miso_soup)(void)
-{
-    // see prepare_soup()
-    // io_irq_ctrl_hw_t *irq_ctrl_base = get_core_num() ? &iobank0_hw->proc1_irq_ctrl : &iobank0_hw->proc0_irq_ctrl;
-    // io_ro_32 *status_reg_cs = &irq_ctrl_base->ints[PIN_CS / 8];
-
-    uint events = (*status_reg_cs >> 4 * (PIN_CS % 8)) & 0xf;
-    if (events) {
-        if (events & GPIO_IRQ_EDGE_FALL) {
-            gpio_set_function(PIN_MISO, GPIO_FUNC_SPI);
-        }
-        else if (events & GPIO_IRQ_EDGE_RISE) {
-            gpio_set_function(PIN_MISO, GPIO_FUNC_SIO);
-        }
-        gpio_acknowledge_irq(PIN_CS, events);
-    }
-}
+PIO pio;
+uint sm;
+uint offset;
 
 void __time_critical_func(core1_task)()
 {
+//    PIO pio;
+//    uint sm;
 
-    reset_spi();
+    pio_spi_slave_init(&pio, &sm, &offset);
+
+    uint32_t pc = pio_sm_get_pc(pio, sm);
+    printf("State Machine PC: %u offset=%u\n", pc, offset);
+
+    printf("PINCTRL   = %08lx\n", pio->sm[sm].pinctrl);
+    printf("EXECCTRL  = %08lx\n", pio->sm[sm].execctrl);
+    printf("SHIFTCTRL = %08lx\n", pio->sm[sm].shiftctrl);
+
+    pio_sm_put(pio, sm, 0xdeadc0de); 
+    pio_sm_put(pio, sm, 0xdeadc0de); 
 
     for(;;) {
-        spi_exchange();
+        // prepare data
+        uint32_t all = gpio_get_all();
+        uint8_t rows = all & 0xff;
 
-        // if we receive strange crap, fix it with a reset
-        if (last_cmd != 0xe5 && last_cmd != 0xe6 && last_cmd != 0xe7 && last_cmd != 0xe8) {
-            printf("last_cmd=%02x, reset\n", last_cmd);
-            reset_spi();
+        // RUSLAT|US|SS|000|SBROS|VVOD
+        uint8_t modkeys = ((all >> MODKEYS_LSB) & 7) << PC_MODKEYS_LSB;
+
+        modkeys |= (1 & (all >> PIN_VVOD)) << 0;
+        modkeys |= (1 & (all >> PIN_SBROS)) << 1;
+
+        // 0: read command
+        txbyte = (modkeys << 8) | rows;
+        //txbyte = 0x55aa; //(modkeys << 8) | rows;
+        
+        //spi_get_hw(SPI_PORT)->dr = (uint32_t)txbyte; // prime up tx buffer
+        pio_sm_put(pio, sm, txbyte << 16);
+        //pio_sm_put(pio, sm, 0xdeadc0de); 
+
+        //    while (!spi_is_readable(SPI_PORT)) 
+        //        tight_loop_contents();
+        //    rxbyte[2] = gpio_get(PIN_CS);
+        //
+
+        uint16_t hw_data = (uint16_t)pio_sm_get_blocking(pio, sm);
+        rxbyte[0] = hw_data & 0xff;
+        rxbyte[1] = (hw_data >> 8) & 0xff;
+
+        last_cmd = rxbyte[1];
+        switch (last_cmd) {
+            case 0xe5:
+                // column select
+                select_columns(rxbyte[0]);
+                break;
+            case 0xe6:
+                // send rows (primed)
+                break;
+            case 0xe7:
+                // read modkeys (primed)
+                break;
+            case 0xe8:
+                // set rus/lat
+                gpio_put(PIN_INDRUS, (rxbyte[0] >> PC_BIT_INDRUS) & 1);
+                break;
         }
+
+        for (size_t i = 0; i < 4; ++i) {
+            if (debug_i < debug.size()) {
+                debug[debug_i++] = rxbyte[i];
+            }
+        }
+
+        //sleep_us(1000);
+        //pc = pio_sm_get_pc(pio, sm);
+        //printf("State Machine PC: %u offset=%u cmd=%02x %02x\n", pc, offset, rxbyte[0], rxbyte[1]);
+
+        //// if we receive strange crap, fix it with a reset
+        //if (last_cmd != 0xe5 && last_cmd != 0xe6 && last_cmd != 0xe7 && last_cmd != 0xe8) {
+        //    printf("last_cmd=%02x, reset\n", last_cmd);
+        //    reset_spi();
+        //}
     }
 }
 
 int main()
 {
     stdio_init_all();
-    sleep_us(4000000);
+    sleep_ms(4000);
     printf("v06c-mini-keyboard\n");
 
+#define PLAY_DED 0
+
+#if PLAY_DED
+    gpio_set_function(PIN_MISO, GPIO_FUNC_SIO);
+    gpio_set_function(PIN_CS,   GPIO_FUNC_SIO);
+    gpio_set_function(PIN_SCK,  GPIO_FUNC_SIO);
+    gpio_set_function(PIN_MOSI, GPIO_FUNC_SIO);
+
+    gpio_set_dir(PIN_MISO, GPIO_IN);
+    gpio_set_dir(PIN_CS,   GPIO_IN);
+    gpio_set_dir(PIN_SCK,  GPIO_IN);
+    gpio_set_dir(PIN_MOSI, GPIO_IN);
+
+    gpio_disable_pulls(PIN_MISO);
+    gpio_disable_pulls(PIN_CS);
+    gpio_disable_pulls(PIN_SCK);
+    gpio_disable_pulls(PIN_MOSI);
+
+    for(;;) {
+        printf("gruuuu...\n");
+        sleep_us(1000000);
+    };
+#endif
     // bits 8..15 are columns/outputs
     // bits 0..7 are rows/inputs
     // modkeys are separate inputs
@@ -191,37 +179,33 @@ int main()
     // indrus
     gpio_put(PIN_INDRUS, 1); // off
 
+//    multicore_launch_core1(core1_task);
+//
+//    for (;;) {
+//        sleep_ms(100);
+//        uint32_t pc = pio_sm_get_pc(pio, sm);
+//        printf("State Machine PC: %u offset=%u\n", pc, offset);
+//    }
 
-    spi_init(SPI_PORT, 6000*1000);
-    gpio_set_function(PIN_MISO, GPIO_FUNC_SIO);
-    //gpio_set_function(PIN_MISO, GPIO_FUNC_SPI);
-    gpio_set_function(PIN_CS,   GPIO_FUNC_SPI);
-    gpio_set_function(PIN_SCK,  GPIO_FUNC_SPI);
-    gpio_set_function(PIN_MOSI, GPIO_FUNC_SPI);
 
+    core1_task();
 
-    // manually switch off MISO
-    gpio_set_irq_enabled(PIN_CS,  GPIO_IRQ_EDGE_FALL,true);
-    gpio_set_irq_enabled(PIN_CS,  GPIO_IRQ_EDGE_RISE, true);
-    irq_set_exclusive_handler(IO_IRQ_BANK0, miso_soup);
-
-    prepare_soup();
-    irq_set_enabled(IO_IRQ_BANK0, true);
-
-    reset_spi();
-
-    multicore_launch_core1(core1_task);
+    for (;;) {
+        sleep_us(1000000);
+    }
 
     // core0 has nothing to do, but we can print useful debug info
     for(;;) {
         if (debug_i == debug.size()) {
-            ++debug_i;
+            ++debug_i; // stop collecting debug, stop printing stuff
             for (int i = 0; i < debug.size(); i += 4) {
                 for (int n = 0; n < 4; ++n) {
                     printf("%02x ", debug[i + n]);
                 }
                 printf("\n");
             }
+            printf("---\n");
+            debug_i = 0;
         }
     }
 

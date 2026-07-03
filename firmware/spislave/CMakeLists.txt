@@ -23,9 +23,12 @@ project(spislave C CXX ASM)
 # Initialise the Raspberry Pi Pico SDK
 pico_sdk_init()
 
+        
 # Add executable. Default name is the project name, version 0.1
 
-add_executable(spislave spislave.cpp )
+add_executable(spislave spislave.cpp spi_slave_duplex.cpp)
+
+pico_generate_pio_header(spislave ${CMAKE_CURRENT_LIST_DIR}/spi_slave_duplex.pio)
 
 pico_set_program_name(spislave "spislave")
 pico_set_program_version(spislave "0.1")
@@ -48,7 +51,7 @@ target_include_directories(spislave PRIVATE
 # Add any user requested libraries
 target_link_libraries(spislave 
         hardware_spi
+        hardware_pio
         )
 
 pico_add_extra_outputs(spislave)
-
