@@ -62,8 +62,8 @@ void __time_critical_func(core1_task)()
     printf("EXECCTRL  = %08lx\n", pio->sm[sm].execctrl);
     printf("SHIFTCTRL = %08lx\n", pio->sm[sm].shiftctrl);
 
-    pio_sm_put(pio, sm, 0xdeadc0de); 
-    pio_sm_put(pio, sm, 0xdeadc0de); 
+    //pio_sm_put(pio, sm, 0xdeadc0de); 
+    //pio_sm_put(pio, sm, 0xdeadc0de); 
 
     for(;;) {
         // prepare data
